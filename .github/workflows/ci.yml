@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Check formatting
+        run: uv run ruff format --check simphysica tests
+
+      - name: Run CPU test suite
+        run: uv run python -m pytest -q -m "not gpu and not slow and not interactive"
+
+  gpu:
+    # Runs only where a self-hosted runner with a CUDA device and the labels
+    # below is registered; set the repository variable GPU_RUNNER to true then.
+    if: vars.GPU_RUNNER == 'true'
+    needs: cpu
+    runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Verify CUDA is available
+        run: >-
+          uv run python -c
+          'import warp as wp; wp.init(); assert wp.get_cuda_device_count() >= 1'
+
+      - name: Run CUDA tests
+        run: uv run python -m pytest -q -m gpu

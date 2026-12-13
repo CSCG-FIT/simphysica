@@ -1,0 +1,24 @@
+# One CLI to format the code tree - https://github.com/numtide/treefmt
+
+on-unmatched = "debug"
+
+[formatter.nix]
+command = "nix"
+options = ["fmt"]
+includes = ["*.nix"]
+excludes = []
+priority = 0
+
+[formatter.toml]
+command = "taplo"
+options = ["format"]
+includes = ["*.toml"]
+excludes = []
+priority = 0
+
+[formatter.python]
+command = "ruff"
+options = ["format"]
+includes = ["*.py"]
+excludes = []
+priority = 0

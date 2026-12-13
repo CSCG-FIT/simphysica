@@ -1,0 +1,651 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+# Local Warp implementation of the collision kernel.
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import warp as wp
+from newton import GeoType
+
+from .collision_contact_data import ContactData
+from .collision_convex import create_solve_convex_multi_contact
+from .collision_support import (
+    GenericShapeData,
+    GeoTypeEx,
+    SupportMapDataProvider,
+    support_map,
+    unpack_mesh_ptr,
+)
+
+
+@wp.func
+def is_discrete_shape(shape_type: int) -> bool:
+    """A discrete shape can be represented with a finite amount of flat polygon faces."""
+    return (
+        shape_type == GeoType.BOX
+        or shape_type == GeoType.CONVEX_MESH
+        or shape_type == GeoTypeEx.TRIANGLE
+        or shape_type == GeoTypeEx.TRIANGLE_PRISM
+        or shape_type == GeoType.PLANE
+    )
+
+
+@wp.func
+def project_point_onto_plane(
+    point: wp.vec3, plane_point: wp.vec3, plane_normal: wp.vec3
+) -> wp.vec3:
+    """
+    Project a point onto a plane defined by a point and normal.
+
+    Args:
+        point: The point to project
+        plane_point: A point on the plane
+        plane_normal: Normal vector of the plane (should be normalized)
+
+    Returns:
+        The projected point on the plane
+    """
+    to_point = point - plane_point
+    distance_to_plane = wp.dot(to_point, plane_normal)
+    projected_point = point - plane_normal * distance_to_plane
+    return projected_point
+
+
+@wp.func
+def post_process_minkowski_only(
+    contact_data: ContactData,
+    shape_a: GenericShapeData,
+    pos_a_adjusted: wp.vec3,
+    rot_a: wp.quat,
+    shape_b: GenericShapeData,
+    pos_b_adjusted: wp.vec3,
+    rot_b: wp.quat,
+) -> ContactData:
+    """Lean post-processor: Minkowski sphere/capsule adjustment only, no axial rolling."""
+    type_a = shape_a.shape_type
+    type_b = shape_b.shape_type
+    normal = contact_data.contact_normal_a_to_b
+    radius_eff_a = contact_data.radius_eff_a
+    radius_eff_b = contact_data.radius_eff_b
+
+    if type_a == GeoType.SPHERE or type_a == GeoType.CAPSULE:
+        contact_data.contact_point_center = (
+            contact_data.contact_point_center + normal * (radius_eff_a * 0.5)
+        )
+        contact_data.contact_distance = contact_data.contact_distance - radius_eff_a
+
+    if type_b == GeoType.SPHERE or type_b == GeoType.CAPSULE:
+        contact_data.contact_point_center = (
+            contact_data.contact_point_center - normal * (radius_eff_b * 0.5)
+        )
+        contact_data.contact_distance = contact_data.contact_distance - radius_eff_b
+
+    return contact_data
+
+
+@wp.func
+def post_process_axial_on_discrete_contact(
+    contact_data: ContactData,
+    shape_a: GenericShapeData,
+    pos_a_adjusted: wp.vec3,
+    rot_a: wp.quat,
+    shape_b: GenericShapeData,
+    pos_b_adjusted: wp.vec3,
+    rot_b: wp.quat,
+) -> ContactData:
+    """
+    Post-process a single contact for minkowski objects and axial shape rolling.
+
+    This function handles:
+    1. Minkowski objects (spheres/capsules): Adjusts contact point and distance for rounded geometry
+    2. Axial shapes on discrete surfaces: Projects contact point for rolling stabilization
+
+    Args:
+        contact_data: Contact data to post-process
+        shape_a: Shape data for shape A
+        pos_a_adjusted: Position of shape A
+        rot_a: Orientation of shape A
+        shape_b: Shape data for shape B
+        pos_b_adjusted: Position of shape B
+        rot_b: Orientation of shape B
+
+    Returns:
+        Post-processed contact data
+    """
+    type_a = shape_a.shape_type
+    type_b = shape_b.shape_type
+    normal = contact_data.contact_normal_a_to_b
+    radius_eff_a = contact_data.radius_eff_a
+    radius_eff_b = contact_data.radius_eff_b
+
+    # 1. Minkowski object processing for spheres and capsules
+    # Adjust contact point and distance for sphere/capsule A
+    if type_a == GeoType.SPHERE or type_a == GeoType.CAPSULE:
+        contact_data.contact_point_center = (
+            contact_data.contact_point_center + normal * (radius_eff_a * 0.5)
+        )
+        contact_data.contact_distance = contact_data.contact_distance - radius_eff_a
+
+    # Adjust contact point and distance for sphere/capsule B
+    if type_b == GeoType.SPHERE or type_b == GeoType.CAPSULE:
+        contact_data.contact_point_center = (
+            contact_data.contact_point_center - normal * (radius_eff_b * 0.5)
+        )
+        contact_data.contact_distance = contact_data.contact_distance - radius_eff_b
+
+    # 2. Axial shape rolling stabilization (cylinders and cones on discrete surfaces)
+    is_discrete_a = is_discrete_shape(type_a)
+    is_discrete_b = is_discrete_shape(type_b)
+    is_axial_a = type_a == GeoType.CYLINDER or type_a == GeoType.CONE
+    is_axial_b = type_b == GeoType.CYLINDER or type_b == GeoType.CONE
+
+    # Only process if we have discrete vs axial configuration
+    if (is_discrete_a and is_axial_b) or (is_discrete_b and is_axial_a):
+        # Extract the axial shape parameters
+        if is_discrete_a and is_axial_b:
+            shape_axis = wp.quat_rotate(rot_b, wp.vec3(0.0, 0.0, 1.0))
+            shape_radius = shape_b.scale[0]
+            shape_half_height = shape_b.scale[1]
+            is_cone = type_b == GeoType.CONE
+            shape_pos = pos_b_adjusted
+            axial_normal = normal
+        else:  # is_discrete_b and is_axial_a
+            shape_axis = wp.quat_rotate(rot_a, wp.vec3(0.0, 0.0, 1.0))
+            shape_radius = shape_a.scale[0]
+            shape_half_height = shape_a.scale[1]
+            is_cone = type_a == GeoType.CONE
+            shape_pos = pos_a_adjusted
+            axial_normal = -normal  # Flip normal for shape A
+
+        # Check if shape is in rolling configuration
+        axis_normal_dot = wp.abs(wp.dot(shape_axis, axial_normal))
+
+        # Compute threshold based on shape type
+        is_rolling = False
+        if is_cone:
+            # For a cone rolling on its base, the axis makes an angle with the normal
+            cone_half_angle = wp.atan2(shape_radius, 2.0 * shape_half_height)
+            tolerance_angle = wp.static(2.0 * wp.pi / 180.0)  # 2 degrees
+            lower_threshold = wp.sin(cone_half_angle - tolerance_angle)
+            upper_threshold = wp.sin(cone_half_angle + tolerance_angle)
+
+            if (
+                axis_normal_dot >= lower_threshold
+                and axis_normal_dot <= upper_threshold
+            ):
+                is_rolling = True
+        else:
+            # For cylinder: axis should be perpendicular to normal (dot product ≈ 0)
+            perpendicular_threshold = wp.static(math.sin(2.0 * math.pi / 180.0))
+            if axis_normal_dot <= perpendicular_threshold:
+                is_rolling = True
+
+        # If rolling, project contact point onto the projection plane
+        if is_rolling:
+            projection_plane_normal = wp.normalize(wp.cross(shape_axis, axial_normal))
+            point_on_projection_plane = shape_pos
+
+            # Project the contact point
+            projected_point = project_point_onto_plane(
+                contact_data.contact_point_center,
+                point_on_projection_plane,
+                projection_plane_normal,
+            )
+
+            # Update the contact with the projected point
+            contact_data.contact_point_center = projected_point
+
+    return contact_data
+
+
+def create_compute_gjk_mpr_contacts(
+    writer_func: Any,
+    post_process_contact: Any = post_process_axial_on_discrete_contact,
+    support_func: Any = None,
+):
+    """
+    Factory function to create a compute_gjk_mpr_contacts function with a specific writer function.
+
+    Args:
+        writer_func: Function to write contact data (signature: (ContactData, writer_data) -> None)
+        post_process_contact: Function to post-process contact data
+        support_func: Support mapping function (defaults to support_map)
+
+    Returns:
+        A compute_gjk_mpr_contacts function with the writer function baked in
+    """
+    if support_func is None:
+        support_func = support_map
+
+    @wp.func
+    def compute_gjk_mpr_contacts(
+        shape_a_data: GenericShapeData,
+        shape_b_data: GenericShapeData,
+        rot_a: wp.quat,
+        rot_b: wp.quat,
+        pos_a_adjusted: wp.vec3,
+        pos_b_adjusted: wp.vec3,
+        rigid_gap: float,
+        shape_a: int,
+        shape_b: int,
+        margin_a: float,
+        margin_b: float,
+        writer_data: Any,
+        sort_sub_key: int = 0,
+    ):
+        """
+        Compute contacts between two shapes using GJK/MPR algorithm and write them.
+
+        Args:
+            shape_a_data: Generic shape data for shape A (contains shape_type)
+            shape_b_data: Generic shape data for shape B (contains shape_type)
+            rot_a: Orientation of shape A
+            rot_b: Orientation of shape B
+            pos_a_adjusted: Adjusted position of shape A
+            pos_b_adjusted: Adjusted position of shape B
+            rigid_gap: Contact gap for rigid bodies
+            shape_a: Index of shape A
+            shape_b: Index of shape B
+            margin_a: Per-shape margin offset for shape A (signed distance padding)
+            margin_b: Per-shape margin offset for shape B (signed distance padding)
+            writer_data: Data structure for contact writer
+            sort_sub_key: Sub-key for deterministic contact sorting (e.g. triangle/edge index)
+        """
+        data_provider = SupportMapDataProvider()
+
+        radius_eff_a = float(0.0)
+        radius_eff_b = float(0.0)
+
+        small_radius = 0.0001
+
+        # Get shape types from shape data
+        type_a = shape_a_data.shape_type
+        type_b = shape_b_data.shape_type
+
+        # Special treatment for minkowski objects
+        if type_a == GeoType.SPHERE or type_a == GeoType.CAPSULE:
+            radius_eff_a = shape_a_data.scale[0]
+            shape_a_data.scale[0] = small_radius
+
+        if type_b == GeoType.SPHERE or type_b == GeoType.CAPSULE:
+            radius_eff_b = shape_b_data.scale[0]
+            shape_b_data.scale[0] = small_radius
+
+        # Pre-pack ContactData template with static information
+        contact_template = ContactData()
+        contact_template.radius_eff_a = radius_eff_a
+        contact_template.radius_eff_b = radius_eff_b
+        contact_template.margin_a = margin_a
+        contact_template.margin_b = margin_b
+        contact_template.shape_a = shape_a
+        contact_template.shape_b = shape_b
+        contact_template.gap_sum = rigid_gap
+        contact_template.sort_sub_key = sort_sub_key
+
+        wp.static(
+            create_solve_convex_multi_contact(
+                support_func, writer_func, post_process_contact
+            )
+        )(
+            shape_a_data,
+            shape_b_data,
+            rot_a,
+            rot_b,
+            pos_a_adjusted,
+            pos_b_adjusted,
+            data_provider,
+            rigid_gap + radius_eff_a + radius_eff_b + margin_a + margin_b,
+            type_a == GeoType.SPHERE
+            or type_b == GeoType.SPHERE
+            or type_a == GeoType.ELLIPSOID
+            or type_b == GeoType.ELLIPSOID,
+            writer_data,
+            contact_template,
+        )
+
+    return compute_gjk_mpr_contacts
+
+
+@wp.func
+def compute_tight_aabb_from_support(
+    shape_data: GenericShapeData,
+    orientation: wp.quat,
+    center_pos: wp.vec3,
+    data_provider: SupportMapDataProvider,
+) -> tuple[wp.vec3, wp.vec3]:
+    """
+    Compute tight AABB for a shape using support function.
+
+    Args:
+        shape_data: Generic shape data
+        orientation: Shape orientation (quaternion)
+        center_pos: Center position of the shape
+        data_provider: Support map data provider
+
+    Returns:
+        Tuple of (aabb_min, aabb_max) in world space
+    """
+    # Transpose orientation matrix to transform world axes to local space
+    # Convert quaternion to 3x3 rotation matrix and transpose (inverse rotation)
+    rot_mat = wp.quat_to_matrix(orientation)
+    rot_mat_t = wp.transpose(rot_mat)
+
+    # Transform world axes to local space (multiply by transposed rotation = inverse rotation)
+    local_x = wp.vec3(rot_mat_t[0, 0], rot_mat_t[1, 0], rot_mat_t[2, 0])
+    local_y = wp.vec3(rot_mat_t[0, 1], rot_mat_t[1, 1], rot_mat_t[2, 1])
+    local_z = wp.vec3(rot_mat_t[0, 2], rot_mat_t[1, 2], rot_mat_t[2, 2])
+
+    # Compute AABB extents by evaluating support function in local space
+    # Dot products are done in local space to avoid expensive rotations
+
+    min_x = float(0.0)
+    max_x = float(0.0)
+    min_y = float(0.0)
+    max_y = float(0.0)
+    min_z = float(0.0)
+    max_z = float(0.0)
+
+    if shape_data.shape_type == GeoType.CONVEX_MESH:
+        # Single-pass AABB: iterate over vertices once, project onto all 3 axes.
+        # This replaces 6 separate support_map calls (each iterating all vertices)
+        # with 1 pass that computes min/max projections simultaneously.
+        mesh_ptr = unpack_mesh_ptr(shape_data.auxiliary)
+        mesh = wp.mesh_get(mesh_ptr)
+        mesh_scale = shape_data.scale
+        num_verts = mesh.points.shape[0]
+
+        # Pre-scale axes: dot(local_axis, scale*v) == dot(scale*local_axis, v)
+        scaled_x = wp.cw_mul(local_x, mesh_scale)
+        scaled_y = wp.cw_mul(local_y, mesh_scale)
+        scaled_z = wp.cw_mul(local_z, mesh_scale)
+
+        min_x = float(1.0e10)
+        max_x = float(-1.0e10)
+        min_y = float(1.0e10)
+        max_y = float(-1.0e10)
+        min_z = float(1.0e10)
+        max_z = float(-1.0e10)
+
+        for i in range(num_verts):
+            p = mesh.points[i]
+            vx = wp.dot(p, scaled_x)
+            vy = wp.dot(p, scaled_y)
+            vz = wp.dot(p, scaled_z)
+            min_x = wp.min(min_x, vx)
+            max_x = wp.max(max_x, vx)
+            min_y = wp.min(min_y, vy)
+            max_y = wp.max(max_y, vy)
+            min_z = wp.min(min_z, vz)
+            max_z = wp.max(max_z, vz)
+    else:
+        # Generic path: 6 support evaluations for other shape types (all O(1))
+        support_point = support_map(shape_data, local_x, data_provider)
+        max_x = wp.dot(local_x, support_point)
+
+        support_point = support_map(shape_data, local_y, data_provider)
+        max_y = wp.dot(local_y, support_point)
+
+        support_point = support_map(shape_data, local_z, data_provider)
+        max_z = wp.dot(local_z, support_point)
+
+        support_point = support_map(shape_data, -local_x, data_provider)
+        min_x = wp.dot(local_x, support_point)
+
+        support_point = support_map(shape_data, -local_y, data_provider)
+        min_y = wp.dot(local_y, support_point)
+
+        support_point = support_map(shape_data, -local_z, data_provider)
+        min_z = wp.dot(local_z, support_point)
+
+    # AABB in world space (add world position to extents)
+    aabb_min = wp.vec3(min_x, min_y, min_z) + center_pos
+    aabb_max = wp.vec3(max_x, max_y, max_z) + center_pos
+
+    return aabb_min, aabb_max
+
+
+@wp.func
+def compute_bounding_sphere_from_aabb(
+    aabb_lower: wp.vec3, aabb_upper: wp.vec3
+) -> tuple[wp.vec3, float]:
+    """
+    Compute a bounding sphere from an AABB.
+
+    Returns:
+        Tuple of (center, radius) where center is the AABB center and radius is half the diagonal.
+    """
+    center = 0.5 * (aabb_lower + aabb_upper)
+    half_extents = 0.5 * (aabb_upper - aabb_lower)
+    radius = wp.length(half_extents)
+    return center, radius
+
+
+@wp.func
+def convert_infinite_plane_to_cube(
+    shape_data: GenericShapeData,
+    plane_rotation: wp.quat,
+    plane_position: wp.vec3,
+    other_position: wp.vec3,
+    other_radius: float,
+) -> tuple[GenericShapeData, wp.vec3]:
+    """
+    Convert an infinite plane into a cube proxy for GJK/MPR collision detection.
+
+    Since GJK/MPR cannot handle infinite planes, we create a finite cube where:
+    - The cube is positioned with its top face at the plane surface
+    - The cube's lateral dimensions are sized based on the other object's bounding sphere
+    - The cube extends only 'downward' from the plane (half-space in -Z direction in plane's local frame)
+
+    Args:
+        shape_data: The plane's shape data (should have shape_type == GeoType.PLANE)
+        plane_rotation: The plane's orientation (plane normal is along local +Z)
+        plane_position: The plane's position in world space
+        other_position: The other object's position in world space
+        other_radius: Bounding sphere radius of the colliding object
+
+    Returns:
+        Tuple of (modified_shape_data, adjusted_position):
+        - modified_shape_data: GenericShapeData configured as a BOX
+        - adjusted_position: The cube's center position (centered on other object projected to plane)
+    """
+    result = GenericShapeData()
+    result.shape_type = GeoType.BOX
+
+    # Size the cube based on the other object's bounding sphere radius
+    # Make it large enough to always contain potential contact points
+    # The lateral dimensions (x, y) should be at least 2x the radius to ensure coverage
+    lateral_size = other_radius * 10.0
+
+    # The depth (z) should be large enough to encompass the potential collision region
+    # Half-space behavior: cube extends only below the plane surface (negative Z)
+    depth = other_radius * 10.0
+
+    # Set the box half-extents
+    # x, y: lateral coverage (parallel to plane)
+    # z: depth perpendicular to plane
+    result.scale = wp.vec3(lateral_size, lateral_size, depth)
+
+    # Position the cube center at the plane surface, directly under/over the other object
+    # Project the other object's position onto the plane
+    plane_normal = wp.quat_rotate(plane_rotation, wp.vec3(0.0, 0.0, 1.0))
+    to_other = other_position - plane_position
+    distance_along_normal = wp.dot(to_other, plane_normal)
+
+    # Point on plane surface closest to the other object
+    plane_surface_point = other_position - plane_normal * distance_along_normal
+
+    # Position cube center slightly below the plane surface so the top face is at the surface
+    # Since the cube has half-extent 'depth', its top face is at center + depth*normal
+    # We want: center + depth*normal = plane_surface, so center = plane_surface - depth*normal
+    adjusted_position = plane_surface_point - plane_normal * depth
+
+    return result, adjusted_position
+
+
+@wp.func
+def check_infinite_plane_bsphere_overlap(
+    shape_data_a: GenericShapeData,
+    shape_data_b: GenericShapeData,
+    pos_a: wp.vec3,
+    pos_b: wp.vec3,
+    quat_a: wp.quat,
+    quat_b: wp.quat,
+    bsphere_center_a: wp.vec3,
+    bsphere_center_b: wp.vec3,
+    bsphere_radius_a: float,
+    bsphere_radius_b: float,
+) -> bool:
+    """
+    Check if an infinite plane overlaps with another shape's bounding sphere.
+    Treats the plane as a half-space: objects on or below the plane (negative side of the normal)
+    are considered to overlap and will generate contacts.
+    Returns True if they overlap, False otherwise.
+    Uses data already extracted by extract_shape_data.
+    """
+    type_a = shape_data_a.shape_type
+    type_b = shape_data_b.shape_type
+    scale_a = shape_data_a.scale
+    scale_b = shape_data_b.scale
+
+    # Check if either shape is an infinite plane
+    is_infinite_plane_a = (type_a == GeoType.PLANE) and (
+        scale_a[0] == 0.0 and scale_a[1] == 0.0
+    )
+    is_infinite_plane_b = (type_b == GeoType.PLANE) and (
+        scale_b[0] == 0.0 and scale_b[1] == 0.0
+    )
+
+    # If neither is an infinite plane, return True (no culling)
+    if not (is_infinite_plane_a or is_infinite_plane_b):
+        return True
+
+    # Determine which is the plane and which is the other shape
+    if is_infinite_plane_a:
+        plane_pos = pos_a
+        plane_quat = quat_a
+        other_center = bsphere_center_b
+        other_radius = bsphere_radius_b
+    else:
+        plane_pos = pos_b
+        plane_quat = quat_b
+        other_center = bsphere_center_a
+        other_radius = bsphere_radius_a
+
+    # Compute plane normal (plane's local +Z axis in world space)
+    plane_normal = wp.quat_rotate(plane_quat, wp.vec3(0.0, 0.0, 1.0))
+
+    # Distance from sphere center to plane (positive = above plane, negative = below plane)
+    center_dist = wp.dot(other_center - plane_pos, plane_normal)
+
+    # Treat plane as a half-space: objects on or below the plane (negative side) generate contacts
+    # Remove absolute value to only check penetration side
+    return center_dist <= other_radius
+
+
+def create_find_contacts(
+    writer_func: Any, support_func: Any = None, post_process_contact: Any = None
+):
+    """
+    Factory function to create a find_contacts function with a specific writer function.
+
+    Args:
+        writer_func: Function to write contact data (signature: (ContactData, writer_data) -> None)
+        support_func: Support mapping function (defaults to support_map)
+        post_process_contact: Post-processing function (defaults to post_process_axial_on_discrete_contact)
+
+    Returns:
+        A find_contacts function with the writer function baked in
+    """
+    if support_func is None:
+        support_func = support_map
+    if post_process_contact is None:
+        post_process_contact = post_process_axial_on_discrete_contact
+
+    @wp.func
+    def find_contacts(
+        pos_a: wp.vec3,
+        pos_b: wp.vec3,
+        quat_a: wp.quat,
+        quat_b: wp.quat,
+        shape_data_a: GenericShapeData,
+        shape_data_b: GenericShapeData,
+        is_infinite_plane_a: bool,
+        is_infinite_plane_b: bool,
+        bsphere_radius_a: float,
+        bsphere_radius_b: float,
+        rigid_gap: float,
+        shape_a: int,
+        shape_b: int,
+        margin_a: float,
+        margin_b: float,
+        writer_data: Any,
+    ):
+        """
+        Find contacts between two shapes using GJK/MPR algorithm and write them using the writer function.
+
+        Args:
+            pos_a: Position of shape A in world space
+            pos_b: Position of shape B in world space
+            quat_a: Orientation of shape A
+            quat_b: Orientation of shape B
+            shape_data_a: Generic shape data for shape A (contains shape_type)
+            shape_data_b: Generic shape data for shape B (contains shape_type)
+            is_infinite_plane_a: Whether shape A is an infinite plane
+            is_infinite_plane_b: Whether shape B is an infinite plane
+            bsphere_radius_a: Bounding sphere radius of shape A
+            bsphere_radius_b: Bounding sphere radius of shape B
+            rigid_gap: Contact gap for rigid bodies
+            shape_a: Index of shape A
+            shape_b: Index of shape B
+            margin_a: Per-shape margin offset for shape A (signed distance padding)
+            margin_b: Per-shape margin offset for shape B (signed distance padding)
+            writer_data: Data structure for contact writer
+        """
+        if writer_data.contact_count[0] >= writer_data.contact_max:
+            return
+
+        # Convert infinite planes to cube proxies for GJK/MPR compatibility
+        # Use the OTHER object's radius to properly size the cube
+        # Only convert if it's an infinite plane (finite planes can be handled normally)
+        pos_a_adjusted = pos_a
+        if is_infinite_plane_a:
+            # Position the cube based on the OTHER object's position (pos_b)
+            # Note: convert_infinite_plane_to_cube modifies shape_data_a.shape_type to BOX
+            shape_data_a, pos_a_adjusted = convert_infinite_plane_to_cube(
+                shape_data_a, quat_a, pos_a, pos_b, bsphere_radius_b + rigid_gap
+            )
+
+        pos_b_adjusted = pos_b
+        if is_infinite_plane_b:
+            # Position the cube based on the OTHER object's position (pos_a)
+            # Note: convert_infinite_plane_to_cube modifies shape_data_b.shape_type to BOX
+            shape_data_b, pos_b_adjusted = convert_infinite_plane_to_cube(
+                shape_data_b, quat_b, pos_b, pos_a, bsphere_radius_a + rigid_gap
+            )
+
+        # Compute and write contacts using GJK/MPR
+        wp.static(
+            create_compute_gjk_mpr_contacts(
+                writer_func,
+                post_process_contact=post_process_contact,
+                support_func=support_func,
+            )
+        )(
+            shape_data_a,
+            shape_data_b,
+            quat_a,
+            quat_b,
+            pos_a_adjusted,
+            pos_b_adjusted,
+            rigid_gap,
+            shape_a,
+            shape_b,
+            margin_a,
+            margin_b,
+            writer_data,
+        )
+
+    return find_contacts

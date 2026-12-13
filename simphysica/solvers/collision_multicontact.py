@@ -1,0 +1,1059 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+# Local Warp implementation of the collision kernel.
+# orthonormal_basis (newton.math) is inlined.
+
+# This code is based on the multi-contact manifold generation from Jitter Physics 2
+# Original: https://github.com/notgiven688/jitterphysics2
+# Copyright (c) Thorben Linneweber (MIT License)
+# The code has been translated from C# to Python and modified for use in Newton.
+
+"""
+Multi-contact manifold generation for collision detection.
+
+This module implements contact manifold generation algorithms for computing
+multiple contact points between colliding shapes. It includes polygon clipping
+and contact point selection algorithms.
+"""
+
+import math
+from typing import Any
+
+import warp as wp
+
+from .collision_contact_data import ContactData
+
+# Constants
+EPS = 0.00001
+# The tilt angle defines how much the search direction gets tilted while searching for
+# points on the contact manifold.
+TILT_ANGLE_RAD = wp.static(2.0 * math.pi / 180.0)
+SIN_TILT_ANGLE = wp.static(math.sin(TILT_ANGLE_RAD))
+COS_TILT_ANGLE = wp.static(math.cos(TILT_ANGLE_RAD))
+
+COS_DEEPEST_CONTACT_THRESHOLD_ANGLE = wp.static(math.cos(0.1 * math.pi / 180.0))
+
+
+@wp.func
+def orthonormal_basis(n: wp.vec3):
+    """Tangents (b1, b2) of a unit normal (newton.math.orthonormal_basis)."""
+    b1 = wp.vec3()
+    b2 = wp.vec3()
+    if n[2] < 0.0:
+        a = 1.0 / (1.0 - n[2])
+        b = n[0] * n[1] * a
+        b1[0] = 1.0 - n[0] * n[0] * a
+        b1[1] = -b
+        b1[2] = n[0]
+
+        b2[0] = b
+        b2[1] = n[1] * n[1] * a - 1.0
+        b2[2] = -n[1]
+    else:
+        a = 1.0 / (1.0 + n[2])
+        b = -n[0] * n[1] * a
+        b1[0] = 1.0 - n[0] * n[0] * a
+        b1[1] = b
+        b1[2] = -n[0]
+
+        b2[0] = b
+        b2[1] = 1.0 - n[1] * n[1] * a
+        b2[2] = -n[1]
+
+    return b1, b2
+
+
+@wp.func
+def should_include_deepest_contact(normal_dot: float) -> bool:
+    return normal_dot < COS_DEEPEST_CONTACT_THRESHOLD_ANGLE
+
+
+@wp.func
+def excess_normal_deviation(dir_a: wp.vec3, dir_b: wp.vec3) -> bool:
+    """
+    Check if the angle between two direction vectors exceeds the tilt angle threshold.
+
+    This is used to detect when contact polygon normals deviate too much from the
+    collision normal, indicating that the contact manifold may be unreliable.
+
+    Args:
+        dir_a: First direction vector.
+        dir_b: Second direction vector.
+
+    Returns:
+        True if the angle between the vectors exceeds TILT_ANGLE_RAD (2 degrees).
+    """
+    dot = wp.abs(wp.dot(dir_a, dir_b))
+    return dot < COS_TILT_ANGLE
+
+
+@wp.func
+def signed_area(a: wp.vec2, b: wp.vec2, query_point: wp.vec2) -> float:
+    """
+    Calculates twice the signed area for the triangle (a, b, query_point).
+
+    The result's sign indicates the triangle's orientation and is a robust way
+    to check which side of a line a point is on.
+
+    Args:
+        a: The first vertex of the triangle and the start of the line segment.
+        b: The second vertex of the triangle and the end of the line segment.
+        query_point: The third vertex of the triangle, the point to test against the line a-b.
+
+    Returns:
+        The result's sign determines the orientation of the points:
+        - Positive (> 0): The points are in a counter-clockwise (CCW) order.
+          This means query_point is to the "left" of the directed line from a to b.
+        - Negative (< 0): The points are in a clockwise (CW) order.
+          This means query_point is to the "right" of the directed line from a to b.
+        - Zero (== 0): The points are collinear; query_point lies on the infinite line defined by a and b.
+    """
+    # It returns twice the signed area of the triangle
+    return (b[0] - a[0]) * (query_point[1] - a[1]) - (b[1] - a[1]) * (
+        query_point[0] - a[0]
+    )
+
+
+@wp.func
+def ray_plane_intersection(
+    ray_origin: wp.vec3, ray_direction: wp.vec3, plane_d: float, plane_normal: wp.vec3
+) -> wp.vec3:
+    """
+    Compute intersection of a ray with a plane.
+
+    The plane is defined by the equation: dot(point, plane_normal) + plane_d = 0
+    where plane_d = -dot(point_on_plane, plane_normal).
+
+    Args:
+        ray_origin: Starting point of the ray.
+        ray_direction: Direction vector of the ray.
+        plane_d: Plane distance parameter (negative dot product of any point on plane with normal).
+        plane_normal: Normal vector of the plane.
+
+    Returns:
+        Intersection point of the ray with the plane.
+    """
+    denom = wp.dot(ray_direction, plane_normal)
+    # Avoid division by zero; if denom is near zero, return origin unchanged
+    if wp.abs(denom) < 1.0e-12:
+        return ray_origin
+    # Plane equation: dot(point, normal) + d = 0
+    # Solve for t: dot(ray_origin + t*ray_direction, normal) + d = 0
+    # t = -(dot(ray_origin, normal) + d) / dot(ray_direction, normal)
+    t = -(wp.dot(ray_origin, plane_normal) + plane_d) / denom
+    return ray_origin + ray_direction * t
+
+
+@wp.struct
+class BodyProjector:
+    """
+    Plane projector for back-projecting contact points onto shape surfaces.
+
+    The plane is defined by the equation: dot(point, normal) + plane_d = 0
+    where plane_d = -dot(point_on_plane, normal) for any point on the plane.
+
+    This representation uses a single float instead of storing a full point_on_plane vector,
+    saving 8 bytes per projector (2 floats on typical architectures with alignment).
+    """
+
+    plane_d: float
+    normal: wp.vec3
+
+
+@wp.struct
+class IncrementalPlaneTracker:
+    reference_point: wp.vec3
+    previous_point: wp.vec3
+    normal: wp.vec3
+    largest_area_sq: float
+
+
+@wp.func
+def update_incremental_plane_tracker(
+    tracker: IncrementalPlaneTracker,
+    current_point: wp.vec3,
+    current_point_id: int,
+) -> IncrementalPlaneTracker:
+    """
+    Update the incremental plane tracker with a new point.
+    """
+    if current_point_id == 0:
+        tracker.reference_point = current_point
+        tracker.largest_area_sq = 0.0
+    elif current_point_id == 1:
+        tracker.previous_point = current_point
+    else:
+        edge1 = tracker.previous_point - tracker.reference_point
+        edge2 = current_point - tracker.reference_point
+        cross = wp.cross(edge1, edge2)
+        area_sq = wp.dot(cross, cross)
+        if area_sq > tracker.largest_area_sq:
+            tracker.largest_area_sq = area_sq
+            tracker.normal = cross
+        tracker.previous_point = current_point
+    return tracker
+
+
+@wp.func
+def compute_line_segment_projector_normal(
+    segment_dir: wp.vec3,
+    reference_normal: wp.vec3,
+) -> wp.vec3:
+    """
+    Compute a normal for a line segment projector that is perpendicular to the segment
+    and lies in the plane defined by the segment and the reference normal.
+
+    Args:
+        segment_dir: Direction vector of the line segment.
+        reference_normal: Normal from the other body to use as reference.
+
+    Returns:
+        Normalized normal vector for the line segment projector.
+    """
+    right = wp.cross(segment_dir, reference_normal)
+    normal = wp.cross(right, segment_dir)
+    length = wp.length(normal)
+    return normal / length if length > 1.0e-12 else reference_normal
+
+
+@wp.func
+def create_body_projectors(
+    plane_tracker_a: IncrementalPlaneTracker,
+    anchor_point_a: wp.vec3,
+    plane_tracker_b: IncrementalPlaneTracker,
+    anchor_point_b: wp.vec3,
+    contact_normal: wp.vec3,
+) -> tuple[BodyProjector, BodyProjector]:
+    projector_a = BodyProjector()
+    projector_b = BodyProjector()
+
+    if (
+        plane_tracker_a.largest_area_sq == 0.0
+        and plane_tracker_b.largest_area_sq == 0.0
+    ):
+        # Both are line segments - compute normals using contact_normal as reference
+        dir_a = plane_tracker_a.previous_point - plane_tracker_a.reference_point
+        dir_b = plane_tracker_b.previous_point - plane_tracker_b.reference_point
+
+        point_on_plane_a = 0.5 * (
+            plane_tracker_a.reference_point + plane_tracker_a.previous_point
+        )
+        projector_a.normal = compute_line_segment_projector_normal(
+            dir_a, contact_normal
+        )
+        projector_a.plane_d = -wp.dot(point_on_plane_a, projector_a.normal)
+
+        point_on_plane_b = 0.5 * (
+            plane_tracker_b.reference_point + plane_tracker_b.previous_point
+        )
+        projector_b.normal = compute_line_segment_projector_normal(
+            dir_b, contact_normal
+        )
+        projector_b.plane_d = -wp.dot(point_on_plane_b, projector_b.normal)
+
+        return projector_a, projector_b
+
+    if plane_tracker_a.largest_area_sq > 0.0:
+        len_n = wp.sqrt(wp.max(1.0e-12, plane_tracker_a.largest_area_sq))
+        projector_a.normal = plane_tracker_a.normal / len_n
+        projector_a.plane_d = -wp.dot(anchor_point_a, projector_a.normal)
+    if plane_tracker_b.largest_area_sq > 0.0:
+        len_n = wp.sqrt(wp.max(1.0e-12, plane_tracker_b.largest_area_sq))
+        projector_b.normal = plane_tracker_b.normal / len_n
+        projector_b.plane_d = -wp.dot(anchor_point_b, projector_b.normal)
+
+    if plane_tracker_a.largest_area_sq == 0.0:
+        dir = plane_tracker_a.previous_point - plane_tracker_a.reference_point
+        point_on_plane_a = 0.5 * (
+            plane_tracker_a.reference_point + plane_tracker_a.previous_point
+        )
+        projector_a.normal = compute_line_segment_projector_normal(
+            dir, projector_b.normal
+        )
+        projector_a.plane_d = -wp.dot(point_on_plane_a, projector_a.normal)
+
+    if plane_tracker_b.largest_area_sq == 0.0:
+        dir = plane_tracker_b.previous_point - plane_tracker_b.reference_point
+        point_on_plane_b = 0.5 * (
+            plane_tracker_b.reference_point + plane_tracker_b.previous_point
+        )
+        projector_b.normal = compute_line_segment_projector_normal(
+            dir, projector_a.normal
+        )
+        projector_b.plane_d = -wp.dot(point_on_plane_b, projector_b.normal)
+
+    return projector_a, projector_b
+
+
+@wp.func
+def body_projector_project(
+    proj: BodyProjector,
+    input: wp.vec3,
+    contact_normal: wp.vec3,
+) -> wp.vec3:
+    """
+    Project a point back onto the original shape surface using a plane projector.
+
+    This function casts a ray from the input point along the contact normal and
+    finds where it intersects the projector's plane.
+
+    Args:
+        proj: Body projector defining the projection plane.
+        input: Point to project (typically in contact plane space).
+        contact_normal: Direction to cast the ray (typically the collision normal).
+
+    Returns:
+        Projected point on the shape's surface in world space.
+    """
+    # Only plane projection is supported
+    return ray_plane_intersection(input, contact_normal, proj.plane_d, proj.normal)
+
+
+@wp.func
+def intersection_point(
+    trim_seg_start: wp.vec2, trim_seg_end: wp.vec2, a: wp.vec2, b: wp.vec2
+) -> wp.vec2:
+    """
+    Calculate the intersection point between a line segment and a polygon edge.
+
+    It is known that a and b lie on different sides of the trim segment.
+
+    Args:
+        trim_seg_start: Start point of the trimming segment.
+        trim_seg_end: End point of the trimming segment.
+        a: First point of the polygon edge.
+        b: Second point of the polygon edge.
+
+    Returns:
+        The intersection point as a vec2.
+    """
+    # Since a and b are on opposite sides, their signed areas have opposite signs
+    # We can optimize: abs(signed_a) + abs(signed_b) = abs(signed_a - signed_b)
+    signed_a = signed_area(trim_seg_start, trim_seg_end, a)
+    signed_b = signed_area(trim_seg_start, trim_seg_end, b)
+    interp_ab = wp.abs(signed_a) / wp.abs(signed_a - signed_b)
+
+    # Interpolate between a and b
+    return (1.0 - interp_ab) * a + interp_ab * b
+
+
+@wp.func
+def insert_vec2(arr: wp.array[wp.vec2], arr_count: int, index: int, element: wp.vec2):
+    """
+    Insert an element into an array at the specified index, shifting elements to the right.
+
+    Args:
+        arr: Array to insert into.
+        arr_count: Current number of elements in the array.
+        index: Index at which to insert the element.
+        element: Element to insert.
+    """
+    i = arr_count
+    while i > index:
+        arr[i] = arr[i - 1]
+        i -= 1
+    arr[index] = element
+
+
+@wp.func
+def trim_in_place(
+    trim_seg_start: wp.vec2,
+    trim_seg_end: wp.vec2,
+    loop: wp.array[wp.vec2],
+    loop_count: int,
+) -> int:
+    """
+    Trim a polygon in place using a line segment (Sutherland-Hodgman clip).
+
+    All points are in 2D contact plane space.
+
+    Args:
+        trim_seg_start: Start point of the trimming segment.
+        trim_seg_end: End point of the trimming segment.
+        loop: Array of loop vertices (2D).
+        loop_count: Number of vertices in the loop.
+
+    Returns:
+        New number of vertices in the trimmed loop.
+    """
+    if loop_count < 3:
+        return loop_count
+
+    intersection_a = wp.vec2(0.0, 0.0)
+    change_a = int(-1)
+    intersection_b = wp.vec2(0.0, 0.0)
+    change_b = int(-1)
+
+    keep = bool(False)
+
+    # Check first vertex
+    prev_outside = bool(signed_area(trim_seg_start, trim_seg_end, loop[0]) <= 0.0)
+
+    for i in range(loop_count):
+        next_idx = (i + 1) % loop_count
+        outside = signed_area(trim_seg_start, trim_seg_end, loop[next_idx]) <= 0.0
+
+        if outside != prev_outside:
+            intersection = intersection_point(
+                trim_seg_start, trim_seg_end, loop[i], loop[next_idx]
+            )
+            if change_a < 0:
+                change_a = i
+                keep = not prev_outside
+                intersection_a = intersection
+            else:
+                change_b = i
+                intersection_b = intersection
+
+        prev_outside = outside
+
+    if change_a >= 0 and change_b >= 0:
+        loop_indexer = int(-1)
+        new_loop_count = int(loop_count)
+
+        i = int(0)
+        while i < loop_count:
+            # If the current vertex is on the side to be kept, copy it.
+            if keep:
+                loop_indexer += 1
+                loop[loop_indexer] = loop[i]
+
+            # If the current edge intersects the trim line, add the intersection point.
+            if i == change_a or i == change_b:
+                pt = intersection_a if i == change_a else intersection_b
+
+                # Handle special case: insertion needed when loop_indexer == i and not keep.
+                if loop_indexer == i and not keep:
+                    loop_indexer += 1
+                    insert_vec2(loop, new_loop_count, loop_indexer, pt)
+
+                    new_loop_count += 1
+                    i += 1
+                    change_b += 1
+                    loop_count += 1
+                else:
+                    loop_indexer += 1
+                    loop[loop_indexer] = pt
+
+                keep = not keep
+
+            i += 1
+
+        new_loop_count = loop_indexer + 1
+    elif prev_outside:
+        new_loop_count = 0
+    else:
+        new_loop_count = loop_count
+
+    return new_loop_count
+
+
+@wp.func
+def trim_all_in_place(
+    trim_poly: wp.array[wp.vec2],
+    trim_poly_count: int,
+    loop: wp.array[wp.vec2],
+    loop_count: int,
+) -> int:
+    """
+    Trim a polygon using all edges of another polygon (Sutherland-Hodgman clipping).
+
+    Both polygons (trim_poly and loop) are in 2D contact plane space and they are both convex.
+
+    Args:
+        trim_poly: Array of vertices defining the trimming polygon (2D).
+        trim_poly_count: Number of vertices in the trimming polygon.
+        loop: Array of vertices in the loop to be trimmed (2D).
+        loop_count: Number of vertices in the loop.
+
+    Returns:
+        New number of vertices in the trimmed loop.
+    """
+
+    if trim_poly_count <= 1:
+        return wp.min(1, loop_count)  # There is no trim polygon
+
+    move_distance = float(1e-5)
+
+    if trim_poly_count == 2:
+        # Convert line segment to thin rectangle
+        p0 = trim_poly[0]
+        p1 = trim_poly[1]
+
+        dir_x = p1[0] - p0[0]
+        dir_y = p1[1] - p0[1]
+        dir_len = wp.sqrt(dir_x * dir_x + dir_y * dir_y)
+
+        if dir_len > 1e-10:
+            perp_x = -dir_y / dir_len
+            perp_y = dir_x / dir_len
+
+            offset_x = perp_x * move_distance
+            offset_y = perp_y * move_distance
+
+            trim_poly[0] = wp.vec2(p0[0] - offset_x, p0[1] - offset_y)
+            trim_poly[1] = wp.vec2(p1[0] - offset_x, p1[1] - offset_y)
+            trim_poly[2] = wp.vec2(p1[0] + offset_x, p1[1] + offset_y)
+            trim_poly[3] = wp.vec2(p0[0] + offset_x, p0[1] + offset_y)
+            trim_poly_count = 4
+        else:
+            return wp.min(1, loop_count)
+
+    if loop_count == 2:
+        # Convert line segment to thin rectangle
+        p0 = loop[0]
+        p1 = loop[1]
+
+        dir_x = p1[0] - p0[0]
+        dir_y = p1[1] - p0[1]
+        dir_len = wp.sqrt(dir_x * dir_x + dir_y * dir_y)
+
+        if dir_len > 1e-10:
+            perp_x = -dir_y / dir_len
+            perp_y = dir_x / dir_len
+
+            offset_x = perp_x * move_distance
+            offset_y = perp_y * move_distance
+
+            loop[0] = wp.vec2(p0[0] - offset_x, p0[1] - offset_y)
+            loop[1] = wp.vec2(p1[0] - offset_x, p1[1] - offset_y)
+            loop[2] = wp.vec2(p1[0] + offset_x, p1[1] + offset_y)
+            loop[3] = wp.vec2(p0[0] + offset_x, p0[1] + offset_y)
+
+            loop_count = 4
+        else:
+            return wp.min(1, loop_count)
+
+    current_loop_count = loop_count
+
+    trim_poly_0 = trim_poly[0]  # This allows to do more memory aliasing
+    for i in range(trim_poly_count):
+        trim_seg_start = trim_poly[i]
+        trim_seg_end = trim_poly_0 if i == trim_poly_count - 1 else trim_poly[i + 1]
+        current_loop_count = trim_in_place(
+            trim_seg_start, trim_seg_end, loop, current_loop_count
+        )
+
+    return current_loop_count
+
+
+@wp.func
+def approx_max_quadrilateral_area_with_calipers(
+    hull: wp.array[wp.vec2], hull_count: int
+) -> wp.vec4i:
+    """
+    Finds an approximate maximum area quadrilateral inside a convex hull in O(n) time
+    using the Rotating Calipers algorithm to find the hull's diameter.
+
+    Args:
+        hull: Array of hull vertices (2D).
+        hull_count: Number of vertices in the hull.
+
+    Returns:
+        vec4i containing (p1, p2, p3, p4) where p1, p2, p3, p4 are the indices
+        of the quadrilateral vertices that form the maximum area quadrilateral.
+    """
+    n = hull_count
+
+    # --- Step 1: Find the hull's diameter using Rotating Calipers in O(n) ---
+    p1 = int(0)
+    p3 = int(1)
+    hp1 = hull[p1]
+    hp3 = hull[p3]
+    diff = wp.vec2(hp1[0] - hp3[0], hp1[1] - hp3[1])
+    max_dist_sq = diff[0] * diff[0] + diff[1] * diff[1]
+
+    # Relative epsilon for tie-breaking: only update if new value is at least (1 + epsilon) times better
+    # This is scale-invariant and avoids catastrophic cancellation in floating-point comparisons
+    # Important for objects with circular geometry to ensure consistent point selection
+    tie_epsilon_rel = 1.0e-3
+
+    # Start with point j opposite point i=0
+    j = int(1)
+    for i in range(n):
+        # For the current point i, find its antipodal point j by advancing j
+        # while the area of the triangle formed by the edge (i, i+1) and point j increases.
+        # This is equivalent to finding the point j furthest from the edge (i, i+1).
+        hull_i = hull[i]
+        hull_i_plus_1 = hull[(i + 1) % n]
+
+        while True:
+            hull_j = hull[j]
+            hull_j_plus_1 = hull[(j + 1) % n]
+
+            area_j_plus_1 = signed_area(hull_i, hull_i_plus_1, hull_j_plus_1)
+            area_j = signed_area(hull_i, hull_i_plus_1, hull_j)
+
+            if area_j_plus_1 > area_j:
+                j = (j + 1) % n
+            else:
+                break
+
+        # Now, (i, j) is an antipodal pair. Check its distance (2D)
+        hi = hull[i]
+        hj = hull[j]
+        d1 = wp.vec2(hi[0] - hj[0], hi[1] - hj[1])
+        dist_sq_1 = d1[0] * d1[0] + d1[1] * d1[1]
+        # Use relative tie-breaking: only update if new distance is meaningfully larger
+        if dist_sq_1 > max_dist_sq * (1.0 + tie_epsilon_rel):
+            max_dist_sq = dist_sq_1
+            p1 = i
+            p3 = j
+
+        # The next point, (i+1, j), is also an antipodal pair. Check its distance too (2D)
+        hip1 = hull[(i + 1) % n]
+        d2 = wp.vec2(hip1[0] - hj[0], hip1[1] - hj[1])
+        dist_sq_2 = d2[0] * d2[0] + d2[1] * d2[1]
+        # Use relative tie-breaking: only update if new distance is meaningfully larger
+        if dist_sq_2 > max_dist_sq * (1.0 + tie_epsilon_rel):
+            max_dist_sq = dist_sq_2
+            p1 = (i + 1) % n
+            p3 = j
+
+    # --- Step 2: Find points p2 and p4 furthest from the diameter (p1, p3) ---
+    p2 = int(0)
+    p4 = int(0)
+    max_area_1 = float(0.0)
+    max_area_2 = float(0.0)
+
+    hull_p1 = hull[p1]
+    hull_p3 = hull[p3]
+
+    for i in range(n):
+        # Use the signed area to determine which side of the line the point is on.
+        hull_i = hull[i]
+        area = signed_area(hull_p1, hull_p3, hull_i)
+
+        # Use relative tie-breaking: only update if new area is meaningfully larger
+        if area > max_area_1 * (1.0 + tie_epsilon_rel):
+            max_area_1 = area
+            p2 = i
+        elif -area > max_area_2 * (1.0 + tie_epsilon_rel):  # Check the other side
+            max_area_2 = -area
+            p4 = i
+
+    return wp.vec4i(p1, p2, p3, p4)
+
+
+@wp.func
+def remove_zero_length_edges(
+    loop: wp.array[wp.vec2], loop_count: int, eps: float
+) -> int:
+    """
+    Remove zero-length edges from a polygon loop.
+
+    Args:
+        loop: Array of loop vertices (2D).
+        loop_count: Number of vertices in the loop.
+        eps: Epsilon threshold for considering edges as zero-length.
+
+    Returns:
+        New number of vertices in the cleaned loop.
+    """
+    if loop_count < 2:
+        return 0
+
+    write_idx = int(0)
+
+    for read_idx in range(1, loop_count):
+        diff = loop[read_idx] - loop[write_idx]
+        if wp.length_sq(diff) > eps:
+            write_idx += 1
+            loop[write_idx] = loop[read_idx]
+
+    # Handle loop closure
+    if write_idx > 0:
+        diff = loop[write_idx] - loop[0]
+        if wp.length_sq(diff) < eps:
+            new_loop_count = write_idx
+        else:
+            new_loop_count = write_idx + 1
+    else:
+        new_loop_count = write_idx + 1
+
+    if new_loop_count < 2:
+        new_loop_count = 0
+
+    return new_loop_count
+
+
+@wp.func
+def add_avoid_duplicates_vec2(
+    arr: wp.array[wp.vec2], arr_count: int, vec: wp.vec2, eps: float
+) -> tuple[int, bool]:
+    """
+    Add a vector to an array, avoiding duplicates.
+
+    Args:
+        arr: Array to add to.
+        arr_count: Current number of elements in the array.
+        vec: Vector to add.
+        eps: Epsilon threshold for duplicate detection.
+
+    Returns:
+        Tuple of (new_count, was_added) where was_added is True if point was added
+    """
+    # Check for duplicates. If the new vertex 'vec' is too close to the first or last existing vertex, ignore it.
+    # This is a simple reduction step to avoid redundant points.
+    if arr_count > 0:
+        if wp.length_sq(arr[0] - vec) < eps:
+            return arr_count, False
+
+    if arr_count > 1:
+        if wp.length_sq(arr[arr_count - 1] - vec) < eps:
+            return arr_count, False
+
+    arr[arr_count] = vec
+    return arr_count + 1, True
+
+
+def create_build_manifold(
+    support_func: Any,
+    writer_func: Any,
+    post_process_contact: Any,
+):
+    """
+    Factory function to create manifold generation functions with a specific support mapping function.
+
+    This factory creates two related functions for multi-contact manifold generation:
+    - build_manifold_core: The core implementation that uses preallocated buffers
+    - build_manifold: The main entry point that handles buffer allocation and result extraction
+
+    Args:
+        support_func: Support mapping function for shapes that takes
+                     (geometry, direction, data_provider) and returns a support point
+        writer_func: Function to write contact data (signature: (ContactData, writer_data) -> None)
+        post_process_contact: Function to post-process contact data
+
+    Returns:
+        build_manifold function that generates up to 5 contact points between two shapes
+        using perturbed support mapping and polygon clipping.
+    """
+
+    @wp.func
+    def extract_4_point_contact_manifolds(
+        m_a: wp.array[wp.vec2],
+        m_a_count: int,
+        m_b: wp.array[wp.vec2],
+        m_b_count: int,
+        normal_local: wp.vec3,
+        cross_vector_1: wp.vec3,
+        cross_vector_2: wp.vec3,
+        center_local: wp.vec3,
+        projector_a: BodyProjector,
+        projector_b: BodyProjector,
+        orientation_a: wp.quat,
+        position_a_world: wp.vec3,
+        normal_world: wp.vec3,
+        writer_data: Any,
+        contact_template: Any,
+        geom_a: Any,
+        geom_b: Any,
+        position_a: wp.vec3,
+        position_b: wp.vec3,
+        quaternion_a: wp.quat,
+        quaternion_b: wp.quat,
+    ) -> tuple[int, float]:
+        """
+        Extract up to 4 contact points from two convex contact polygons and write them immediately.
+
+        All intermediate work (clipping, projectors) operates in shape A's local frame.
+        Final contact points are transformed to world space before writing.
+
+        Args:
+            m_a: Contact polygon vertices for shape A (2D contact plane space, up to 5 points).
+            m_a_count: Number of vertices in polygon A.
+            m_b: Contact polygon vertices for shape B (2D contact plane space, up to 5 points, space for 10).
+            m_b_count: Number of vertices in polygon B.
+            normal_local: Collision normal in A-local frame.
+            cross_vector_1: First tangent vector in A-local frame.
+            cross_vector_2: Second tangent vector in A-local frame.
+            center_local: Center point for back-projection in A-local frame.
+            projector_a: Body projector for shape A (in A-local frame).
+            projector_b: Body projector for shape B (in A-local frame).
+            orientation_a: World orientation of shape A (for final transform).
+            position_a_world: World position of shape A (for final transform).
+            normal_world: Contact normal in world space (for output).
+            writer_data: Data structure for contact writer.
+            contact_template: Pre-packed ContactData with static fields.
+            geom_a: Geometry data for shape A.
+            geom_b: Geometry data for shape B.
+            position_a: World position of shape A (for post_process_contact).
+            position_b: World position of shape B (for post_process_contact).
+            quaternion_a: Orientation of shape A (for post_process_contact).
+            quaternion_b: Orientation of shape B (for post_process_contact).
+
+        Returns:
+            Tuple of (loop_count, normal_dot) where:
+            - loop_count: Number of valid contact points written (0-4)
+            - normal_dot: Absolute dot product of polygon normals
+        """
+
+        normal_dot = wp.abs(wp.dot(projector_a.normal, projector_b.normal))
+
+        loop_count = trim_all_in_place(m_a, m_a_count, m_b, m_b_count)
+
+        loop_count = remove_zero_length_edges(m_b, loop_count, EPS)
+
+        if loop_count > 1:
+            result = wp.vec4i()
+            if loop_count > 4:
+                result = approx_max_quadrilateral_area_with_calipers(m_b, loop_count)
+                loop_count = 4
+            else:
+                result = wp.vec4i(0, 1, 2, 3)
+
+            for i in range(loop_count):
+                ia = int(result[i])
+
+                # Back-project from 2D to 3D in A-local frame
+                p_local = (
+                    m_b[ia].x * cross_vector_1
+                    + m_b[ia].y * cross_vector_2
+                    + center_local
+                )
+
+                a = body_projector_project(projector_a, p_local, normal_local)
+                b = body_projector_project(projector_b, p_local, normal_local)
+                contact_point_local = 0.5 * (a + b)
+                signed_distance = wp.dot(b - a, normal_local)
+
+                # Transform from A-local to world space
+                contact_point_world = (
+                    wp.quat_rotate(orientation_a, contact_point_local)
+                    + position_a_world
+                )
+
+                contact_data = contact_template
+                contact_data.contact_point_center = contact_point_world
+                contact_data.contact_normal_a_to_b = normal_world
+                contact_data.contact_distance = signed_distance
+                contact_data.sort_sub_key = (contact_template.sort_sub_key << 3) | i
+
+                contact_data = post_process_contact(
+                    contact_data,
+                    geom_a,
+                    position_a,
+                    quaternion_a,
+                    geom_b,
+                    position_b,
+                    quaternion_b,
+                )
+                writer_func(contact_data, writer_data, -1)
+        else:
+            normal_dot = 0.0
+            loop_count = 0
+
+        return loop_count, normal_dot
+
+    @wp.func
+    def build_manifold(
+        geom_a: Any,
+        geom_b: Any,
+        orientation_a: wp.quat,
+        position_a_world: wp.vec3,
+        relative_orientation_b: wp.quat,
+        relative_position_b: wp.vec3,
+        p_a: wp.vec3,
+        p_b: wp.vec3,
+        normal: wp.vec3,
+        data_provider: Any,
+        writer_data: Any,
+        contact_template: ContactData,
+    ) -> int:
+        """
+        Build a contact manifold between two convex shapes and write contacts directly.
+
+        All intermediate work operates in shape A's local frame to avoid redundant
+        quaternion transforms. Final contact points are transformed to world space
+        before writing.
+
+        Args:
+            geom_a: Geometry data for the first shape.
+            geom_b: Geometry data for the second shape.
+            orientation_a: World orientation of shape A (for final world-space transform).
+            position_a_world: World position of shape A (for final world-space transform).
+            relative_orientation_b: Orientation of B relative to A.
+            relative_position_b: Position of B relative to A (in A-local frame).
+            p_a: Anchor contact point on shape A in A-local frame (from GJK/MPR).
+            p_b: Anchor contact point on shape B in A-local frame (from GJK/MPR).
+            normal: Contact normal in A-local frame pointing from A to B.
+            data_provider: Support mapping data provider for shape queries.
+            writer_data: Data structure for contact writer.
+            contact_template: Pre-packed ContactData with static fields.
+
+        Returns:
+            Number of valid contact points written (0-5).
+        """
+
+        # Precomputed cos/sin for 5 evenly spaced pentagonal angles (0, 72, 144, 216, 288 deg).
+        PENT_COS_0 = float(1.0)
+        PENT_SIN_0 = float(0.0)
+        PENT_COS_1 = wp.static(math.cos(2.0 * math.pi / 5.0))
+        PENT_SIN_1 = wp.static(math.sin(2.0 * math.pi / 5.0))
+        PENT_COS_2 = wp.static(math.cos(4.0 * math.pi / 5.0))
+        PENT_SIN_2 = wp.static(math.sin(4.0 * math.pi / 5.0))
+        PENT_COS_3 = wp.static(math.cos(6.0 * math.pi / 5.0))
+        PENT_SIN_3 = wp.static(math.sin(6.0 * math.pi / 5.0))
+        PENT_COS_4 = wp.static(math.cos(8.0 * math.pi / 5.0))
+        PENT_SIN_4 = wp.static(math.sin(8.0 * math.pi / 5.0))
+
+        a_count = int(0)
+        b_count = int(0)
+
+        # Orthonormal basis from the collision normal (in A-local frame).
+        tangent_a, tangent_b = orthonormal_basis(normal)
+
+        plane_tracker_a = IncrementalPlaneTracker()
+        plane_tracker_b = IncrementalPlaneTracker()
+
+        center = 0.5 * (p_a + p_b)
+
+        # Allocate buffers: 5 for A, up to 10 for B (5 + clipping headroom)
+        b_buffer = wp.zeros(shape=(10,), dtype=wp.vec2f)
+        a_buffer = wp.array(
+            ptr=b_buffer.ptr + wp.uint64(5 * 8), shape=(5,), dtype=wp.vec2f
+        )
+
+        # --- Step 1: Find Contact Polygons using Perturbed Support Mapping ---
+        # Shape A: support_func returns points in A-local frame directly, no quat_rotate needed.
+        # Shape B: pre-transform basis to B-local, then transform results back to A-local.
+        local_normal_b = wp.quat_rotate_inv(relative_orientation_b, -normal)
+        local_ta_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_a)
+        local_tb_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_b)
+
+        for e in range(5):
+            c = PENT_COS_0
+            s = PENT_SIN_0
+            if e == 1:
+                c = PENT_COS_1
+                s = PENT_SIN_1
+            elif e == 2:
+                c = PENT_COS_2
+                s = PENT_SIN_2
+            elif e == 3:
+                c = PENT_COS_3
+                s = PENT_SIN_3
+            elif e == 4:
+                c = PENT_COS_4
+                s = PENT_SIN_4
+
+            cos_tilt = COS_TILT_ANGLE
+            c_sin = c * SIN_TILT_ANGLE
+            s_sin = s * SIN_TILT_ANGLE
+
+            # Shape A: direction and result both in A-local frame, zero quaternion ops.
+            dir_a = normal * cos_tilt + c_sin * tangent_a + s_sin * tangent_b
+            pt_a_3d = support_func(geom_a, dir_a, data_provider)
+            projected_a = pt_a_3d - center
+            pt_a_2d = wp.vec2(
+                wp.dot(tangent_a, projected_a), wp.dot(tangent_b, projected_a)
+            )
+            a_count, was_added_a = add_avoid_duplicates_vec2(
+                a_buffer, a_count, pt_a_2d, EPS
+            )
+            if was_added_a:
+                plane_tracker_a = update_incremental_plane_tracker(
+                    plane_tracker_a, pt_a_3d, a_count - 1
+                )
+
+            # Shape B: direction in B-local, result transformed to A-local.
+            local_dir_b = (
+                local_normal_b * cos_tilt + c_sin * local_ta_b + s_sin * local_tb_b
+            )
+            pt_b_local = support_func(geom_b, local_dir_b, data_provider)
+            pt_b_3d = (
+                wp.quat_rotate(relative_orientation_b, pt_b_local) + relative_position_b
+            )
+            projected_b = pt_b_3d - center
+            pt_b_2d = wp.vec2(
+                wp.dot(tangent_a, projected_b), wp.dot(tangent_b, projected_b)
+            )
+            b_count, was_added_b = add_avoid_duplicates_vec2(
+                b_buffer, b_count, pt_b_2d, EPS
+            )
+            if was_added_b:
+                plane_tracker_b = update_incremental_plane_tracker(
+                    plane_tracker_b, pt_b_3d, b_count - 1
+                )
+
+        # World-space normal (computed once for all output contacts)
+        normal_world = wp.quat_rotate(orientation_a, normal)
+
+        # World-space positions/orientations for post_process_contact
+        position_a_ws = position_a_world
+        position_b_ws = (
+            wp.quat_rotate(orientation_a, relative_position_b) + position_a_world
+        )
+        quaternion_a_ws = orientation_a
+        quaternion_b_ws = orientation_a * relative_orientation_b
+
+        if a_count < 2 or b_count < 2:
+            count_out = 0
+            normal_dot = 0.0
+        else:
+            projector_a, projector_b = create_body_projectors(
+                plane_tracker_a, p_a, plane_tracker_b, p_b, normal
+            )
+
+            if excess_normal_deviation(
+                normal, projector_a.normal
+            ) or excess_normal_deviation(normal, projector_b.normal):
+                count_out = 0
+                normal_dot = 0.0
+            else:
+                num_manifold_points, normal_dot = extract_4_point_contact_manifolds(
+                    a_buffer,
+                    a_count,
+                    b_buffer,
+                    b_count,
+                    normal,
+                    tangent_a,
+                    tangent_b,
+                    center,
+                    projector_a,
+                    projector_b,
+                    orientation_a,
+                    position_a_world,
+                    normal_world,
+                    writer_data,
+                    contact_template,
+                    geom_a,
+                    geom_b,
+                    position_a_ws,
+                    position_b_ws,
+                    quaternion_a_ws,
+                    quaternion_b_ws,
+                )
+                count_out = wp.min(num_manifold_points, 4)
+
+        if should_include_deepest_contact(normal_dot) or count_out == 0:
+            deepest_center_local = 0.5 * (p_a + p_b)
+            deepest_signed_distance = wp.dot(p_b - p_a, normal)
+
+            deepest_center_world = (
+                wp.quat_rotate(orientation_a, deepest_center_local) + position_a_world
+            )
+
+            contact_data = contact_template
+            contact_data.contact_point_center = deepest_center_world
+            contact_data.contact_normal_a_to_b = normal_world
+            contact_data.contact_distance = deepest_signed_distance
+            contact_data.sort_sub_key = (contact_template.sort_sub_key << 3) | count_out
+
+            contact_data = post_process_contact(
+                contact_data,
+                geom_a,
+                position_a_ws,
+                quaternion_a_ws,
+                geom_b,
+                position_b_ws,
+                quaternion_b_ws,
+            )
+            writer_func(contact_data, writer_data, -1)
+
+            count_out += 1
+
+        return count_out
+
+    return build_manifold
