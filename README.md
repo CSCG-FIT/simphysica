@@ -7,6 +7,7 @@ runtime and offline/tiled camera facade. It is the physics engine of
 
 - **Rigid runtime facade**: [docs/rigid_runtime.md](docs/rigid_runtime.md)
 - **Brush simulation**: [docs/brush.md](docs/brush.md)
+- **License**: Apache License 2.0, see [LICENSE](LICENSE)
 - **Third-party notices & licenses**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## Architecture
