@@ -1,0 +1,126 @@
+{
+  "nodes": {
+    "flake-parts": {
+      "inputs": {
+        "nixpkgs-lib": [
+          "nur-wrvsrx",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1790898470,
+        "narHash": "sha256-zTwuwezD0w3hpga6a6P8emidzAZFyWqlNeRBlpWOOl8=",
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "rev": "024633cd702b10285db5cb19b40ad48d2399ba60",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "type": "github"
+      }
+    },
+    "flake-utils": {
+      "inputs": {
+        "systems": "systems"
+      },
+      "locked": {
+        "lastModified": 1731533236,
+        "narHash": "sha256-l0KFg5HjrsfsO/JpG+r7fRrqm12kzFHyUHqHCVpMMbI=",
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "rev": "11707dc2f618dd54ca8739b309ec4fc024de578b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "type": "github"
+      }
+    },
+    "linyinfeng": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1790355270,
+        "narHash": "sha256-jiKttHAh2pePSK2WkM9/s9Rzdx/eEuALgixjHWG4ljY=",
+        "owner": "linyinfeng",
+        "repo": "nur-packages",
+        "rev": "b4ef4b90a86b5d558cfa8e5c7e217125fdc137fe",
+        "type": "github"
+      },
+      "original": {
+        "owner": "linyinfeng",
+        "repo": "nur-packages",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1791783691,
+        "narHash": "sha256-DwWZkzRReT5Dq5uKpNP43N6BHcrGbmvfzZeXaoyCju0=",
+        "owner": "wrvsrx",
+        "repo": "nixpkgs",
+        "rev": "36752b4fb595f9dc055c266045cf34b34c9bb85c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "wrvsrx",
+        "ref": "patched-nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nur-wrvsrx": {
+      "inputs": {
+        "flake-parts": "flake-parts",
+        "flake-utils": "flake-utils",
+        "linyinfeng": "linyinfeng",
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1791785545,
+        "narHash": "sha256-JeX+uxonacKNx1FMKH68yLHkZzBQ6BBh+gqzZStscfE=",
+        "owner": "wrvsrx",
+        "repo": "nur-packages",
+        "rev": "9c024abf15538a6d3263d5165944e1b85abc8d08",
+        "type": "github"
+      },
+      "original": {
+        "owner": "wrvsrx",
+        "repo": "nur-packages",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "flake-parts": [
+          "nur-wrvsrx",
+          "flake-parts"
+        ],
+        "nixpkgs": [
+          "nur-wrvsrx",
+          "nixpkgs"
+        ],
+        "nur-wrvsrx": "nur-wrvsrx"
+      }
+    },
+    "systems": {
+      "locked": {
+        "lastModified": 1681028828,
+        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
+        "owner": "nix-systems",
+        "repo": "default",
+        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-systems",
+        "repo": "default",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
